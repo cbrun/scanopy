@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::daemon::discovery::service::ops::DiscoveryOps;
 use crate::daemon::utils::base::{DaemonUtils, PlatformDaemonUtils};
-use crate::daemon::utils::scanner::scan_endpoints;
+use crate::daemon::utils::scanner::{EndpointScanOptions, scan_endpoints};
 use crate::server::bindings::r#impl::base::{Binding, BindingDiscriminants};
 use crate::server::discovery::r#impl::types::HostNamingFallback;
 use crate::server::ip_addresses::r#impl::base::{ALL_IP_ADDRESSES_IP, IPAddress, IPAddressBase};
@@ -232,11 +232,14 @@ impl<'a> DockerScanner<'a> {
             tokio::spawn(scan_endpoints(
                 host_ip,
                 cancel.clone(),
-                Some(open_ports.clone()),
-                None,
-                port_scan_batch_size,
-                true,
-                accept_invalid_certs,
+                EndpointScanOptions {
+                    hostname: None,
+                    filter_ports: Some(open_ports.clone()),
+                    use_https_ports: None,
+                    batch_size: port_scan_batch_size,
+                    probe_raw_socket_ports: true,
+                    accept_invalid_certs,
+                },
             ))
             .await
             .map_err(|e| anyhow!("Scan task panicked: {}", e))?

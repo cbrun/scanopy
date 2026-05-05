@@ -4,7 +4,8 @@ use crate::daemon::discovery::service::ops::DiscoveryOps;
 use crate::daemon::discovery::types::base::DiscoveryCriticalError;
 use crate::daemon::utils::base::{DaemonUtils, PlatformDaemonUtils};
 use crate::daemon::utils::scanner::{
-    ScanConcurrencyController, can_arp_scan, scan_endpoints, scan_tcp_ports, scan_udp_ports,
+    EndpointScanOptions, ScanConcurrencyController, can_arp_scan, scan_endpoints, scan_tcp_ports,
+    scan_udp_ports,
 };
 use crate::server::credentials::r#impl::mapping::CredentialQueryPayloadDiscriminants;
 use crate::server::discovery::r#impl::scan_settings::defaults;
@@ -1060,14 +1061,20 @@ impl NetworkScan {
 
         let accept_invalid_certs = ops.config_store.get_accept_invalid_scan_certs().await?;
 
+        // DNS hostname lookup (SNMP sysName fallback now handled by SnmpIntegration.execute())
+        let hostname = self.get_hostname_for_ip(ip).await?;
+
         let endpoint_responses = scan_endpoints(
             ip,
             cancel.clone(),
-            Some(ports_to_check),
-            Some(use_https_ports),
-            effective_batch_size,
-            probe_raw_socket_ports,
-            accept_invalid_certs,
+            EndpointScanOptions {
+                hostname: hostname.clone(),
+                filter_ports: Some(ports_to_check),
+                use_https_ports: Some(use_https_ports),
+                batch_size: effective_batch_size,
+                probe_raw_socket_ports,
+                accept_invalid_certs,
+            },
         )
         .await?;
 
@@ -1092,8 +1099,6 @@ impl NetworkScan {
             "Deep scan complete"
         );
 
-        // DNS hostname lookup (SNMP sysName fallback now handled by SnmpIntegration.execute())
-        let hostname = self.get_hostname_for_ip(ip).await?;
         // MAC enrichment from SNMP ipAddrTable now handled by SnmpIntegration.execute()
         let ip_address = IPAddress::new(IPAddressBase {
             network_id: subnet.base.network_id,

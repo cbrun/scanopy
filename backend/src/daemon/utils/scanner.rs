@@ -576,27 +576,23 @@ pub async fn scan_udp_ports(
 pub async fn scan_endpoints(
     ip: IpAddr,
     cancel: CancellationToken,
-    filter_ports: Option<Vec<PortType>>,
-    use_https_ports: Option<HashMap<u16, bool>>,
-    batch_size: usize,
-    probe_raw_socket_ports: bool,
-    accept_invalid_certs: bool,
+    options: EndpointScanOptions,
 ) -> Result<Vec<EndpointResponse>, Error> {
     use std::collections::HashMap;
 
     let client = reqwest::Client::builder()
         .connect_timeout(SCAN_TIMEOUT)
-        .danger_accept_invalid_certs(accept_invalid_certs)
+        .danger_accept_invalid_certs(options.accept_invalid_certs)
         .build()
         .map_err(|e| anyhow!("Could not build client {}", e))?;
 
     let all_endpoints: Vec<Endpoint> = Service::all_discovery_endpoints()
         .into_iter()
         .filter_map(|e| {
-            if !probe_raw_socket_ports && e.port_type.is_raw_socket() {
+            if !options.probe_raw_socket_ports && e.port_type.is_raw_socket() {
                 return None;
             }
-            if let Some(filter_ports) = &filter_ports {
+            if let Some(filter_ports) = &options.filter_ports {
                 if filter_ports.contains(&e.port_type) {
                     return Some(e);
                 }
@@ -617,15 +613,20 @@ pub async fn scan_endpoints(
     let endpoints: Vec<Endpoint> = unique_endpoints.into_values().collect();
     let total_endpoints = endpoints.len();
 
-    let endpoint_batch_size = std::cmp::min(batch_size / 2, 50);
+    let endpoint_batch_size = std::cmp::min(options.batch_size / 2, 50);
 
-    let use_https_ports_is_none = use_https_ports.is_none();
-    let https_ports = use_https_ports.unwrap_or_default();
+    let use_https_ports_is_none = options.use_https_ports.is_none();
+    let https_ports = options.use_https_ports.unwrap_or_default();
+    let hostname = options.hostname;
+    if let Some(hostname) = &hostname {
+        tracing::debug!(%ip, %hostname, "Endpoint scan will probe hostname authority");
+    }
 
     // Endpoint scanning uses HTTP client with connection pooling, rate limiting less critical
     let responses = batch_scan(endpoints, endpoint_batch_size, 0, cancel, move |endpoint| {
         let client = client.clone();
         let https_ports = https_ports.clone();
+        let hostname = hostname.clone();
         async move {
             let endpoint_with_ip = endpoint.use_ip(ip);
 
@@ -633,26 +634,23 @@ pub async fn scan_endpoints(
             let use_https = https_ports
                 .get(&endpoint.port_type.number())
                 .unwrap_or(&false);
-            let url = format!(
-                "{}:{}{}",
+            let targets = endpoint_probe_targets(
                 ip,
+                hostname.as_deref(),
                 endpoint_with_ip.port_type.number(),
-                endpoint_with_ip.path
+                &endpoint_with_ip.path,
+                use_https_ports_is_none,
+                *use_https,
             );
-            let http_url = format!("http://{}", url);
-            let https_url = format!("https://{}", url);
+            let mut responses = Vec::new();
 
-            // Decide which of HTTP or HTTPS to try first
-            let urls = if use_https_ports_is_none {
-                // No info = try both
-                vec![http_url, https_url]
-            } else if *use_https {
-                vec![https_url, http_url]
-            } else {
-                vec![http_url, https_url]
-            };
+            let mut successful_authority = None;
+            for target in targets {
+                if successful_authority == Some(target.authority_index) {
+                    continue;
+                }
 
-            for url in urls {
+                let url = target.url;
                 tracing::trace!("Trying endpoint: {}", url);
 
                 // Timeout covers TCP connect + TLS handshake + response headers.
@@ -685,12 +683,15 @@ pub async fn scan_endpoints(
                             status,
                             body.len()
                         );
-                        return Some(EndpointResponse {
-                            endpoint: endpoint_with_ip,
+                        responses.push(EndpointResponse {
+                            endpoint: endpoint_with_ip.clone(),
                             headers,
                             body,
                             status,
                         });
+                        if !endpoint_status_allows_protocol_fallback(status) {
+                            successful_authority = Some(target.authority_index);
+                        }
                     }
                     Ok(Err(e)) => {
                         tracing::trace!("Endpoint {} failed: {}", url, e);
@@ -706,10 +707,15 @@ pub async fn scan_endpoints(
                 }
             }
 
-            None
+            if responses.is_empty() {
+                None
+            } else {
+                Some(responses)
+            }
         }
     })
     .await;
+    let responses: Vec<EndpointResponse> = responses.into_iter().flatten().collect();
 
     tracing::debug!(
         ip = %ip,
@@ -719,6 +725,59 @@ pub async fn scan_endpoints(
     );
 
     Ok(responses)
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointScanOptions {
+    pub hostname: Option<String>,
+    pub filter_ports: Option<Vec<PortType>>,
+    pub use_https_ports: Option<HashMap<u16, bool>>,
+    pub batch_size: usize,
+    pub probe_raw_socket_ports: bool,
+    pub accept_invalid_certs: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndpointProbeTarget {
+    url: String,
+    authority_index: usize,
+}
+
+fn endpoint_probe_targets(
+    ip: IpAddr,
+    hostname: Option<&str>,
+    port: u16,
+    path: &str,
+    use_https_ports_is_none: bool,
+    use_https: bool,
+) -> Vec<EndpointProbeTarget> {
+    let mut targets = Vec::new();
+    let mut authorities = vec![(ip.to_string(), true)];
+    if let Some(hostname) = hostname {
+        authorities.push((hostname.to_string(), false));
+    }
+
+    for (authority_index, (authority, _is_ip_authority)) in authorities.into_iter().enumerate() {
+        let base = format!("{}:{}{}", authority, port, path);
+        let urls = if use_https_ports_is_none {
+            vec![format!("http://{}", base), format!("https://{}", base)]
+        } else if use_https {
+            vec![format!("https://{}", base), format!("http://{}", base)]
+        } else {
+            vec![format!("http://{}", base), format!("https://{}", base)]
+        };
+
+        targets.extend(urls.into_iter().map(|url| EndpointProbeTarget {
+            url,
+            authority_index,
+        }));
+    }
+
+    targets
+}
+
+fn endpoint_status_allows_protocol_fallback(status: u16) -> bool {
+    status == 400
 }
 
 pub async fn test_dns_service(ip: IpAddr) -> Result<Option<u16>, Error> {
@@ -1198,5 +1257,92 @@ mod tests {
         assert!(!controller.check_and_handle_error(&conn_refused));
         assert_eq!(controller.batch_size(), 200);
         assert!(!controller.is_degraded());
+    }
+
+    #[test]
+    fn test_endpoint_probe_targets_ip_only_preserves_protocol_order() {
+        let targets =
+            endpoint_probe_targets("192.168.30.9".parse().unwrap(), None, 443, "/", true, false);
+
+        assert_eq!(
+            targets,
+            vec![
+                EndpointProbeTarget {
+                    url: "http://192.168.30.9:443/".to_string(),
+                    authority_index: 0,
+                },
+                EndpointProbeTarget {
+                    url: "https://192.168.30.9:443/".to_string(),
+                    authority_index: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_endpoint_probe_targets_include_hostname_authority() {
+        let targets = endpoint_probe_targets(
+            "192.168.30.9".parse().unwrap(),
+            Some("obeo-sitoolsnew-cilan.obeo.fr"),
+            443,
+            "/",
+            true,
+            false,
+        );
+
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "http://192.168.30.9:443/",
+                "https://192.168.30.9:443/",
+                "http://obeo-sitoolsnew-cilan.obeo.fr:443/",
+                "https://obeo-sitoolsnew-cilan.obeo.fr:443/",
+            ]
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.authority_index)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn test_endpoint_probe_targets_https_preferred_for_each_authority() {
+        let targets = endpoint_probe_targets(
+            "192.168.30.9".parse().unwrap(),
+            Some("obeo-sitoolsnew-cilan.obeo.fr"),
+            443,
+            "/",
+            false,
+            true,
+        );
+
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://192.168.30.9:443/",
+                "http://192.168.30.9:443/",
+                "https://obeo-sitoolsnew-cilan.obeo.fr:443/",
+                "http://obeo-sitoolsnew-cilan.obeo.fr:443/",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_endpoint_status_400_allows_protocol_fallback() {
+        assert!(endpoint_status_allows_protocol_fallback(400));
+    }
+
+    #[test]
+    fn test_endpoint_status_403_stops_protocol_fallback() {
+        assert!(!endpoint_status_allows_protocol_fallback(403));
     }
 }
